@@ -76,6 +76,7 @@ export interface GlassParams {
   circlePresetActiveIndex: number
 }
 
+export type BackgroundType = 'grid' | 'banner' | 'article' | 'fuji'
 export type BackgroundType = 'grid' | 'banner' | 'article' | 'video'
 
 export interface Point {
