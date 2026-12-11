@@ -2,17 +2,20 @@ export { articleTemplate, createArticleElement, type ArticleTemplateOptions } fr
 export { bannerTemplate, createBannerElement, type BannerTemplateOptions } from './banner'
 export { cssAnimationTemplate, createCssAnimationElement } from './css-animation'
 export { fujiTemplate, createFujiElement, type FujiTemplateOptions } from './fuji'
+export { videoTemplate, createVideoElement, type VideoTemplateOptions } from './video'
 
 import { createArticleElement, type ArticleTemplateOptions } from './article'
 import { createBannerElement, type BannerTemplateOptions } from './banner'
 import { createCssAnimationElement } from './css-animation'
 import { createFujiElement, type FujiTemplateOptions } from './fuji'
+import { createVideoElement, type VideoTemplateOptions } from './video'
 import type { BackgroundType } from '../webgpu/types'
 
 export interface BackgroundTemplateOptions {
   article?: ArticleTemplateOptions
   banner?: BannerTemplateOptions
   fuji?: FujiTemplateOptions
+  video?: VideoTemplateOptions
 }
 
 export function createBackgroundElement(
@@ -28,6 +31,8 @@ export function createBackgroundElement(
       return createBannerElement(options.banner ?? { imageUrl: '' })
     case 'fuji':
       return createFujiElement(options.fuji ?? { imageUrl: '' })
+    case 'video':
+      return createVideoElement(options.video ?? { videoUrl: '' })
     default:
       return null
   }

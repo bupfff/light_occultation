@@ -35,6 +35,7 @@ export interface GlassParams {
   // Blur
   blurAmount: number
   blurType: number
+  blurOpacity: number
   progressiveBlur: number
   progressiveBlurType: number
 
@@ -76,6 +77,7 @@ export interface GlassParams {
 }
 
 export type BackgroundType = 'grid' | 'banner' | 'article' | 'fuji'
+export type BackgroundType = 'grid' | 'banner' | 'article' | 'video'
 
 export interface Point {
   x: number

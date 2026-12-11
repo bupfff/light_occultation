@@ -1,5 +1,7 @@
 import html2canvas from 'html2canvas'
-import { GlassInstanceManager, CircleInstance, RectangleInstance, GlassInstance } from './glass-instance-manager'
+import { GlassInstanceManager, CircleInstance, CustomInstance, RectangleInstance, GlassInstance } from './glass-instance-manager'
+import { CUSTOM_SDF_SIZE, type CustomShape } from './custom-shape'
+import { MAX_GLASS_INSTANCES } from './glass-instance'
 import type { ShapeType } from './glass-instance-manager'
 import { createDefaultGlassParams } from './defaults'
 import { createBackgroundElement, isTemplateBackground, type BackgroundTemplateOptions } from '../templates'
@@ -21,6 +23,7 @@ import {
   createPipeline,
 } from './shader'
 import { BackgroundTextureLoader } from './texture-loader'
+import { BlurPyramid } from './gaussian-blur'
 import type { BackgroundType, GlassParams } from './types'
 import { createGlassUniformData, GLASS_UNIFORM_BUFFER_SIZE } from './uniforms'
 
@@ -28,6 +31,8 @@ export type { BackgroundType, GlassParams } from './types'
 export { GlassInstance } from './glass-instance'
 export { CircleInstance, type CircleInstanceConfig } from './circle-instance'
 export { RectangleInstance, type RectangleInstanceConfig } from './rectangle-instance'
+export { CustomInstance, MAX_CUSTOM_SCALE, MIN_CUSTOM_SCALE, type CustomInstanceConfig } from './custom-instance'
+export { MAX_GLASS_INSTANCES } from './glass-instance'
 export { GlassInstanceManager, type ShapeType } from './glass-instance-manager'
 
 export class WebGPURenderer {
@@ -40,6 +45,8 @@ export class WebGPURenderer {
   private bgTexture!: GPUTexture
   private bgSampler!: GPUSampler
   private iconTexture!: GPUTexture
+  private customSdfAtlas!: GPUTexture
+  private customSdfView!: GPUTextureView
   private iconSampler!: GPUSampler
   private bindGroupLayout!: GPUBindGroupLayout
   private textureLoader!: BackgroundTextureLoader
@@ -61,6 +68,14 @@ export class WebGPURenderer {
   private circlePresetStackTextures: GPUTexture[] = []
   private pendingTextureDestroys: GPUTexture[] = []
   private textureDestroyFlushScheduled = false
+  private backgroundVideoElement: HTMLVideoElement | null = null
+  private videoFrameCanvas: HTMLCanvasElement | null = null
+  private videoFrameContext: CanvasRenderingContext2D | null = null
+  private videoTextureMipLevelCount = 1
+
+  // Gaussian blur pyramid for true gaussian blur with progressive blur support
+  private blurPyramid: BlurPyramid | null = null
+  private blurPyramidNeedsUpdate = true
 
   public glassParams: GlassParams = createDefaultGlassParams()
 
@@ -99,6 +114,17 @@ export class WebGPURenderer {
     this.iconTexture = this.createEmptyTexture()
     this.bindGroupLayout = createBindGroupLayout(this.device)
 
+    // One layer per possible glass instance holds sketched shapes' distance fields
+    this.customSdfAtlas = this.device.createTexture({
+      size: [CUSTOM_SDF_SIZE, CUSTOM_SDF_SIZE, MAX_GLASS_INSTANCES],
+      format: 'r16float',
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+    })
+    this.customSdfView = this.customSdfAtlas.createView({
+      dimension: '2d-array',
+      arrayLayerCount: MAX_GLASS_INSTANCES,
+    })
+
     // Initialize glass instance manager for circle/rectangle preset modes
     this._glassInstanceManager = new GlassInstanceManager(
       this.device,
@@ -106,6 +132,9 @@ export class WebGPURenderer {
       this.createEmptyTexture(),
       () => this.rebuildBindGroup()
     )
+
+    // Initialize blur pyramid for true Gaussian blur
+    this.blurPyramid = new BlurPyramid(this.device, 'rgba8unorm')
 
     this.bindGroup = this.createRenderBindGroup(this.bgTexture)
     this.pipeline = createPipeline(this.device, this.format, this.bindGroupLayout)
@@ -130,6 +159,39 @@ export class WebGPURenderer {
 
     // Clean up previous background
     this.cleanupBackground()
+
+    if (type === 'video') {
+      const element = createBackgroundElement(type, {
+        video: { videoUrl: `${import.meta.env.BASE_URL}assets/video.mp4` },
+      })
+      if (!element) return
+
+      const video = element.querySelector('video')
+      if (!video) return
+
+      this.backgroundElement = element
+      const preview = this.canvas.closest('.preview')
+      if (preview) {
+        preview.appendChild(element)
+      } else {
+        document.body.appendChild(element)
+      }
+      element.style.position = 'fixed'
+      element.style.left = '-9999px'
+      element.style.top = '0'
+      element.style.width = `${Math.max(this.canvas.clientWidth, 1)}px`
+      element.style.height = `${Math.max(this.canvas.clientHeight, 1)}px`
+      element.style.opacity = '0'
+      element.style.pointerEvents = 'none'
+
+      await this.setupVideoTexture(video)
+
+      if (requestId !== this.backgroundRequestId) return
+
+      this.glassParams.useImageBg = true
+      this.bindGroup = this.createRenderBindGroup(this.bgTexture)
+      return
+    }
 
     if (isTemplateBackground(type)) {
       const width = this.canvas.clientWidth
@@ -243,7 +305,7 @@ export class WebGPURenderer {
       size: [textureWidth, textureHeight],
       format: 'rgba8unorm',
       mipLevelCount: this.backgroundTextureMipLevelCount,
-      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT,
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC | GPUTextureUsage.RENDER_ATTACHMENT,
     })
 
     // Try to use copyElementImageToTexture
@@ -347,6 +409,144 @@ export class WebGPURenderer {
     this.backgroundElement = null
 
     this.bgTexture = this.textureLoader.createTextureFromCanvas(capturedCanvas)
+    this.blurPyramidNeedsUpdate = true
+  }
+
+  private async setupVideoTexture(video: HTMLVideoElement): Promise<void> {
+    this.backgroundVideoElement = video
+    video.muted = true
+    video.loop = true
+    video.playsInline = true
+    video.preload = 'auto'
+    video.autoplay = true
+
+    if (!video.currentSrc && video.src) {
+      video.src = new URL(video.src, window.location.href).href
+    }
+
+    if (video.readyState < HTMLMediaElement.HAVE_METADATA) {
+      await new Promise<void>((resolve, reject) => {
+        const onLoadedMetadata = () => {
+          video.removeEventListener('loadedmetadata', onLoadedMetadata)
+          video.removeEventListener('error', onError)
+          resolve()
+        }
+        const onError = () => {
+          video.removeEventListener('loadedmetadata', onLoadedMetadata)
+          video.removeEventListener('error', onError)
+          const code = video.error?.code ?? 'unknown'
+          const message = video.error?.message ? `: ${video.error.message}` : ''
+          reject(new Error(`Failed to load video background (${video.currentSrc || video.src}, code ${code}${message})`))
+        }
+        video.addEventListener('loadedmetadata', onLoadedMetadata)
+        video.addEventListener('error', onError)
+        video.load()
+      })
+    }
+
+    try {
+      await video.play()
+    } catch (error) {
+      console.warn('Video autoplay failed:', error)
+    }
+
+    await new Promise<void>((resolve) => {
+      if ('requestVideoFrameCallback' in video) {
+        (video as HTMLVideoElement & { requestVideoFrameCallback: (callback: () => void) => void })
+          .requestVideoFrameCallback(() => resolve())
+      } else {
+        requestAnimationFrame(() => resolve())
+      }
+    })
+
+    const width = Math.max(1, this.canvas.width)
+    const height = Math.max(1, this.canvas.height)
+    const wrapper = video.closest<HTMLElement>('.video-background')
+    if (wrapper) {
+      wrapper.style.width = `${width}px`
+      wrapper.style.height = `${height}px`
+    }
+    this.videoFrameCanvas = document.createElement('canvas')
+    this.videoFrameCanvas.width = width
+    this.videoFrameCanvas.height = height
+    this.videoFrameContext = this.videoFrameCanvas.getContext('2d')
+    this.videoTextureMipLevelCount = Math.floor(Math.log2(Math.max(width, height))) + 1
+    this.backgroundTexture = this.device.createTexture({
+      size: [width, height],
+      format: 'rgba8unorm',
+      mipLevelCount: this.videoTextureMipLevelCount,
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC | GPUTextureUsage.RENDER_ATTACHMENT,
+    })
+    this.bgTexture = this.backgroundTexture
+    this.updateVideoTexture()
+    this.blurPyramidNeedsUpdate = true
+  }
+
+  private updateVideoTexture(): void {
+    const video = this.backgroundVideoElement
+    if (!video || !this.backgroundTexture || video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) return
+    if (video.videoWidth < 1 || video.videoHeight < 1) return
+
+    const width = Math.max(1, this.canvas.width)
+    const height = Math.max(1, this.canvas.height)
+
+    if (this.backgroundTexture.width !== width || this.backgroundTexture.height !== height) {
+      this.deferTextureDestroy(this.backgroundTexture)
+      this.videoTextureMipLevelCount = Math.floor(Math.log2(Math.max(width, height))) + 1
+      this.backgroundTexture = this.device.createTexture({
+        size: [width, height],
+        format: 'rgba8unorm',
+        mipLevelCount: this.videoTextureMipLevelCount,
+        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC | GPUTextureUsage.RENDER_ATTACHMENT,
+      })
+      this.bgTexture = this.backgroundTexture
+      this.bindGroup = this.createRenderBindGroup(this.bgTexture)
+    }
+
+    if (!this.videoFrameCanvas || !this.videoFrameContext) return
+    if (this.videoFrameCanvas.width !== width || this.videoFrameCanvas.height !== height) {
+      this.videoFrameCanvas.width = width
+      this.videoFrameCanvas.height = height
+    }
+
+    const canvasAspect = width / height
+    const videoAspect = video.videoWidth / video.videoHeight
+    let sourceX = 0
+    let sourceY = 0
+    let sourceWidth = video.videoWidth
+    let sourceHeight = video.videoHeight
+
+    if (canvasAspect > videoAspect) {
+      sourceHeight = video.videoWidth / canvasAspect
+      sourceY = (video.videoHeight - sourceHeight) * 0.5
+    } else {
+      sourceWidth = video.videoHeight * canvasAspect
+      sourceX = (video.videoWidth - sourceWidth) * 0.5
+    }
+
+    this.videoFrameContext.drawImage(
+      video,
+      sourceX,
+      sourceY,
+      sourceWidth,
+      sourceHeight,
+      0,
+      0,
+      width,
+      height
+    )
+
+    this.device.queue.copyExternalImageToTexture(
+      { source: this.videoFrameCanvas },
+      { texture: this.backgroundTexture },
+      [width, height]
+    )
+
+    if (this.videoTextureMipLevelCount > 1) {
+      this.textureLoader.generateMipmapsSync(this.backgroundTexture, this.videoTextureMipLevelCount)
+    }
+
+    this.blurPyramidNeedsUpdate = true
   }
 
   /**
@@ -370,9 +570,18 @@ export class WebGPURenderer {
       this.backgroundElement = null
     }
 
+    if (this.backgroundVideoElement) {
+      this.backgroundVideoElement.pause()
+      this.backgroundVideoElement.src = ''
+      this.backgroundVideoElement = null
+    }
+    this.videoFrameCanvas = null
+    this.videoFrameContext = null
+
     if (this.backgroundTexture) {
       this.bgTexture = this.createEmptyTexture()
       this.bindGroup = this.createRenderBindGroup(this.bgTexture)
+      this.blurPyramidNeedsUpdate = true
       this.deferTextureDestroy(this.backgroundTexture)
       this.backgroundTexture = null
     }
@@ -440,6 +649,16 @@ export class WebGPURenderer {
     return this._glassInstanceManager.activeInstance instanceof RectangleInstance
       ? this._glassInstanceManager.activeInstance
       : undefined
+  }
+
+  getActiveCustomInstance(): CustomInstance | undefined {
+    return this._glassInstanceManager.activeInstance instanceof CustomInstance
+      ? this._glassInstanceManager.activeInstance
+      : undefined
+  }
+
+  get glassInstanceCount(): number {
+    return this._glassInstanceManager.count
   }
 
   getActiveGlassInstance(): GlassInstance | undefined {
@@ -535,6 +754,49 @@ export class WebGPURenderer {
     this.glassParams.circlePresetCount = this._glassInstanceManager.count
     this.glassParams.circlePresetActiveIndex = this._glassInstanceManager.activeIndex
     return index
+  }
+
+  addCustomShape(shape: CustomShape): number {
+    const center = this.normalizedShapeCenter(shape)
+    const index = this._glassInstanceManager.addCustomInstance(shape, center.x, center.y)
+    if (index < 0) return index
+
+    const instance = this._glassInstanceManager.getCustomInstance(index)
+    if (instance) {
+      this.uploadCustomShape(instance)
+    }
+    this.glassParams.circlePresetCount = this._glassInstanceManager.count
+    this.glassParams.circlePresetActiveIndex = this._glassInstanceManager.activeIndex
+    return index
+  }
+
+  replaceActiveCustomShape(shape: CustomShape): void {
+    const instance = this.getActiveCustomInstance()
+    if (!instance) return
+
+    const center = this.normalizedShapeCenter(shape)
+    instance.shape = shape
+    instance.scale = 1
+    instance.centerX = center.x
+    instance.centerY = center.y
+    this.uploadCustomShape(instance)
+  }
+
+  private normalizedShapeCenter(shape: CustomShape): { x: number; y: number } {
+    return {
+      x: shape.centerX / this.canvas.clientWidth,
+      y: shape.centerY / this.canvas.clientHeight,
+    }
+  }
+
+  private uploadCustomShape(instance: CustomInstance): void {
+    const { encoded } = instance.shape
+    this.device.queue.writeTexture(
+      { texture: this.customSdfAtlas, origin: [0, 0, instance.customSdfLayer] },
+      encoded.buffer as ArrayBuffer,
+      { bytesPerRow: CUSTOM_SDF_SIZE * encoded.BYTES_PER_ELEMENT, rowsPerImage: CUSTOM_SDF_SIZE },
+      { width: CUSTOM_SDF_SIZE, height: CUSTOM_SDF_SIZE, depthOrArrayLayers: 1 }
+    )
   }
 
   setCirclePresetCircleSize(index: number, size: number): void {
@@ -702,9 +964,27 @@ export class WebGPURenderer {
     if (this.backgroundElement && this.backgroundTexture && this.htmlInCanvasSupport.copyElementImageToTexture) {
       try {
         this.updateBackgroundTexture()
+        this.blurPyramidNeedsUpdate = true
       } catch {
         // Silently ignore texture update errors in render loop
       }
+    }
+
+    if (this.backgroundVideoElement && this.backgroundTexture) {
+      try {
+        this.updateVideoTexture()
+      } catch (error) {
+        console.warn('Video texture update failed:', error)
+      }
+    }
+
+    // Generate blur pyramid from background texture when needed (skip for empty 1x1 textures)
+    if (this.blurPyramidNeedsUpdate && this.blurPyramid && this.bgTexture &&
+        this.bgTexture.width > 1 && this.bgTexture.height > 1) {
+      const dpr = window.devicePixelRatio ?? 1
+      this.blurPyramid.generate(this.bgTexture, dpr)
+      this.bindGroup = this.createRenderBindGroup(this.bgTexture)
+      this.blurPyramidNeedsUpdate = false
     }
 
     // Sync instance data to glassParams for uniforms
@@ -910,7 +1190,9 @@ export class WebGPURenderer {
       this.iconSampler,
       this.createEmptyTexture(),
       this.createEmptyTexture(),
-      this._glassInstanceManager.storageBuffer
+      this._glassInstanceManager.storageBuffer,
+      this.customSdfView,
+      this.blurPyramid?.createView() ?? null
     )
   }
 
@@ -949,10 +1231,11 @@ export class WebGPURenderer {
           size: [this.canvas.width, this.canvas.height],
           format: 'rgba8unorm',
           mipLevelCount: this.backgroundTextureMipLevelCount,
-          usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT,
+          usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC | GPUTextureUsage.RENDER_ATTACHMENT,
         })
         this.bgTexture = this.backgroundTexture
         this.bindGroup = this.createRenderBindGroup(this.bgTexture)
+        this.blurPyramidNeedsUpdate = true
       }
     }
   }

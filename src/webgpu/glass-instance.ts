@@ -5,7 +5,7 @@ export interface GlassInstanceConfig {
   centerX: number
   centerY: number
 
-  // Shape type: 0 = circle, 1 = rect
+  // Shape type: 0 = circle, 1 = rect, 2 = custom
   shapeType: number
 
   // Surface & refraction
@@ -26,6 +26,7 @@ export interface GlassInstanceConfig {
   // Blur
   blurAmount: number
   blurType: number
+  blurOpacity: number
   progressiveBlur: number
   progressiveBlurType: number
 
@@ -79,6 +80,7 @@ export const DEFAULT_GLASS_INSTANCE_CONFIG: GlassInstanceConfig = {
   shadowOffsetY: 8,
   blurAmount: 0,
   blurType: 0,
+  blurOpacity: 1.0,
   progressiveBlur: 0,
   progressiveBlurType: 0,
   specularOpacity: 0.8,
@@ -142,6 +144,7 @@ export abstract class GlassInstance {
   // Blur
   blurAmount: number
   blurType: number
+  blurOpacity: number
   progressiveBlur: number
   progressiveBlurType: number
 
@@ -185,6 +188,9 @@ export abstract class GlassInstance {
   scaleY = 1.0
   runtimeGlassBgOpacity: number | null = null
 
+  // Layer in the custom shape texture array, used by sketched shapes
+  customSdfLayer = 0
+
   constructor(
     device: GPUDevice,
     textureLoader: BackgroundTextureLoader,
@@ -214,6 +220,7 @@ export abstract class GlassInstance {
     this.shadowOffsetY = fullConfig.shadowOffsetY
     this.blurAmount = fullConfig.blurAmount
     this.blurType = fullConfig.blurType
+    this.blurOpacity = fullConfig.blurOpacity
     this.progressiveBlur = fullConfig.progressiveBlur
     this.progressiveBlurType = fullConfig.progressiveBlurType
     this.specularOpacity = fullConfig.specularOpacity
@@ -294,6 +301,7 @@ export abstract class GlassInstance {
     this.shadowOffsetY = other.shadowOffsetY
     this.blurAmount = other.blurAmount
     this.blurType = other.blurType
+    this.blurOpacity = other.blurOpacity
     this.progressiveBlur = other.progressiveBlur
     this.progressiveBlurType = other.progressiveBlurType
     this.specularOpacity = other.specularOpacity
@@ -414,7 +422,7 @@ export abstract class GlassInstance {
     data[i++] = this.pressedGlassBgOpacity
     data[i++] = this.specularThickness
     data[i++] = this.specularBlur
-    data[i++] = 0 // padding
+    data[i++] = this.customSdfLayer
 
     // Remaining padding to reach 64 floats
     while (i < GLASS_INSTANCE_FLOATS) {
